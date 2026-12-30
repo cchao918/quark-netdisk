@@ -8,6 +8,7 @@
 #include <QMap>
 #include <QSharedPointer>
 #include <atomic>
+class QTimer;
 
 struct TransferTask {
     enum Kind { Upload = 0, Download = 1 };
@@ -30,6 +31,8 @@ struct TransferTask {
     QString sha1;
     QString cachePath;
     QString mime;
+    int autoRetryCount = 0;
+    qint64 lastActivityMs = 0;
 
     // 下载
     QString remoteFid;
@@ -96,8 +99,10 @@ public:
     void setPhase(int id, const QString &phase);
     void setRunning(int id);
     void setDoneState(int id, const QString &phase, const QString &error = QString());
+    void failOrAutoRetry(int id, const QString &error);
     void setFailed(int id, const QString &error);
     void setCanceled(int id);
+    bool consumeStalledAbort(int id);
     QString reserveRemoteFileName(const QString &parentFid, const QString &desiredName);
     QString ensureRemoteDir(const QString &parentFid, const QString &desiredName, QString &err);
     void invalidateRemoteListing(const QString &parentFid);
@@ -110,6 +115,7 @@ signals:
 private:
     TransferManager();
     void startJob(int id, int kind);
+    void checkStalledTasks();
     void ensureRemoteListingLoaded(const QString &parentFid);
     QString reserveLocalPath(const QString &dir, const QString &name);
 
@@ -124,10 +130,12 @@ private:
 
     QSet<QString> m_localReserved;
     QSet<int> m_paused;
+    QSet<int> m_stalledAbort;
 
     QThreadPool m_uploadPool;
     QThreadPool m_largeUploadPool;
     QThreadPool m_hugeUploadPool;
     QThreadPool m_downloadPool;
     QThreadPool m_prepPool;
+    QTimer *m_watchdogTimer = nullptr;
 };

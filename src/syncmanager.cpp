@@ -85,6 +85,7 @@ struct SyncJobResult {
     qint64 uploadBytes = 0;
     int doneUploads = 0;
     int failedUploads = 0;
+    int skippedUnreadable = 0;
 };
 
 class SyncJob : public QRunnable {
@@ -100,13 +101,13 @@ public:
         QMetaObject::invokeMethod(&SyncManager::instance(), [grp, res]() {
             SyncManager::instance().onJobFinished(grp.id, res.ok, res.error, res.executed, res.changed,
                                                   res.toUpload, res.toDelete, res.toMkdir, res.uploadBytes,
-                                                  res.doneUploads, res.failedUploads);
+                                                  res.doneUploads, res.failedUploads, res.skippedUnreadable);
         }, Qt::QueuedConnection);
     }
 
 private:
     bool walkLocal(const QString &abs, const QString &rel, QMap<QString, FileState> &files,
-                   QSet<QString> &dirs, QString &err) {
+                   QSet<QString> &dirs, QSet<QString> &skippedUnreadable, QString &err) {
         QDir d(abs);
         if (!d.exists()) { err = QString("本地目录不可访问：%1").arg(abs); return false; }
         QFileInfoList entries = d.entryInfoList(QDir::Dirs | QDir::Files | QDir::NoDotAndDotDot | QDir::Hidden, QDir::Name);
@@ -115,8 +116,13 @@ private:
             QString childRel = rel.isEmpty() ? e.fileName() : rel + "/" + e.fileName();
             if (e.isDir()) {
                 dirs.insert(childRel);
-                if (!walkLocal(e.absoluteFilePath(), childRel, files, dirs, err)) return false;
+                if (!walkLocal(e.absoluteFilePath(), childRel, files, dirs, skippedUnreadable, err)) return false;
             } else if (e.isFile()) {
+                if (!e.isReadable()) {
+                    // root-only 元数据等文件当前用户无读权限，跳过而不是让整组同步报错。
+                    skippedUnreadable.insert(childRel);
+                    continue;
+                }
                 FileState s;
                 s.size = e.size();
                 s.mtime = e.lastModified().toMSecsSinceEpoch();
@@ -166,7 +172,9 @@ private:
 
         QMap<QString, FileState> localFiles;
         QSet<QString> localDirs;
-        if (!walkLocal(g.localDir, "", localFiles, localDirs, err)) { r.error = err; return r; }
+        QSet<QString> skippedRels;
+        if (!walkLocal(g.localDir, "", localFiles, localDirs, skippedRels, err)) { r.error = err; return r; }
+        r.skippedUnreadable = skippedRels.size();
 
         QString rootFid;
         bool remoteRootOk = true;
@@ -261,7 +269,8 @@ private:
         }
 
         for (auto it = remoteFiles.begin(); it != remoteFiles.end(); ++it) {
-            if (!localFiles.contains(it.key())) deleteFids << it.value().first;
+            if (!localFiles.contains(it.key()) && !skippedRels.contains(it.key()))
+                deleteFids << it.value().first;
         }
         for (auto it = remoteDirs.begin(); it != remoteDirs.end(); ++it) {
             const QString rel = it.key();
@@ -792,27 +801,31 @@ void SyncManager::onWatcherFired() {
 
 void SyncManager::onJobFinished(const QString &groupId, bool ok, const QString &error, bool executed,
                                 bool changed, int toUpload, int toDelete, int toMkdir,
-                                qint64 uploadBytes, int doneUploads, int failedUploads) {
+                                qint64 uploadBytes, int doneUploads, int failedUploads,
+                                int skippedUnreadable) {
     SyncGroup g = groupById(groupId);
     if (g.id.isEmpty()) { startNextJob(); return; }
+    const QString skipNote = skippedUnreadable > 0
+                                 ? QString("（跳过 %1 个无权限文件）").arg(skippedUnreadable)
+                                 : QString();
     if (!ok) {
-        updateStatus(groupId, "error", "错误：" + error);
-        emit statusMessage(QString("同步组出错（%1）：%2").arg(g.remotePath, error));
+        updateStatus(groupId, "error", "错误：" + error + skipNote);
+        emit statusMessage(QString("同步组出错（%1）：%2%3").arg(g.remotePath, error, skipNote));
     } else if (failedUploads > 0) {
-        updateStatus(groupId, "error", QString("部分失败：%1 个文件上传失败").arg(failedUploads));
-        emit statusMessage(QString("同步部分失败：%1 个文件上传失败").arg(failedUploads));
+        updateStatus(groupId, "error", QString("部分失败：%1 个文件上传失败%2").arg(failedUploads).arg(skipNote));
+        emit statusMessage(QString("同步部分失败：%1 个文件上传失败%2").arg(failedUploads).arg(skipNote));
     } else if (executed) {
-        updateStatus(groupId, "uptodate", "已是最新");
+        updateStatus(groupId, "uptodate", "已是最新" + skipNote);
         if (changed) {
-            emit statusMessage(QString("同步完成（%1）：上传 %2 项，删除 %3 项，新建目录 %4 个")
-                                   .arg(g.remotePath).arg(doneUploads).arg(toDelete).arg(toMkdir));
+            emit statusMessage(QString("同步完成（%1）：上传 %2 项，删除 %3 项，新建目录 %4 个%5")
+                                   .arg(g.remotePath).arg(doneUploads).arg(toDelete).arg(toMkdir).arg(skipNote));
         }
     } else if (toUpload + toDelete + toMkdir == 0) {
-        updateStatus(groupId, "uptodate", "已是最新");
+        updateStatus(groupId, "uptodate", "已是最新" + skipNote);
     } else {
         updateStatus(groupId, "pending",
-                     QString("待同步：上传 %1 项、删除 %2 项（%3）")
-                         .arg(toUpload).arg(toDelete).arg(humanBytes(uploadBytes)));
+                     QString("待同步：上传 %1 项、删除 %2 项（%3）%4")
+                         .arg(toUpload).arg(toDelete).arg(humanBytes(uploadBytes)).arg(skipNote));
     }
     if (executed && ok) refreshWatcher();
     startNextJob();

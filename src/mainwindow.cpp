@@ -564,7 +564,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     });
     m_tasksRebuildTimer = new QTimer(this);
     m_tasksRebuildTimer->setSingleShot(true);
-    m_tasksRebuildTimer->setInterval(60);
+    m_tasksRebuildTimer->setInterval(200);
     connect(m_tasksRebuildTimer, &QTimer::timeout, this, &MainWindow::rebuildTransferTable);
 
     connect(&mgr, &TransferManager::tasksChanged, this, &MainWindow::onTasksChanged);
@@ -1175,10 +1175,60 @@ void MainWindow::onTasksChanged() {
 
 void MainWindow::rebuildTransferTable() {
     QVector<TransferTask> tasks = TransferManager::instance().snapshot();
-    m_taskTable->setRowCount(tasks.size());
+    auto matchesFilter = [this](const TransferTask &t) {
+        switch (m_taskFilter) {
+        case FilterActive:
+            return t.state == TransferTask::Waiting || t.state == TransferTask::Running || t.state == TransferTask::Paused;
+        case FilterDone:
+            return t.state == TransferTask::Done;
+        case FilterFailed:
+            return t.state == TransferTask::Failed;
+        case FilterCanceled:
+            return t.state == TransferTask::Canceled;
+        default:
+            return true;
+        }
+    };
+    auto isActiveLike = [](const TransferTask &t) {
+        return t.state == TransferTask::Waiting || t.state == TransferTask::Running || t.state == TransferTask::Paused;
+    };
+
+    // 大量同步任务会累积在内存里，界面只渲染进行中任务和最近 300 条已结束任务，避免创建上万行控件卡死主线程。
+    const int kMaxFinishedRows = 300;
+    int finishedCount = 0;
+    for (const TransferTask &t : tasks) {
+        if (matchesFilter(t) && !isActiveLike(t)) ++finishedCount;
+    }
+    int skipFinished = qMax(0, finishedCount - kMaxFinishedRows);
+    QVector<TransferTask> visible;
+    visible.reserve(finishedCount + 16);
+    for (const TransferTask &t : tasks) {
+        if (!matchesFilter(t)) continue;
+        if (!isActiveLike(t) && skipFinished > 0) {
+            --skipFinished;
+            continue;
+        }
+        visible.append(t);
+    }
+
+    bool sameRows = (visible.size() == m_rowOfTask.size());
+    if (sameRows) {
+        for (int row = 0; row < visible.size(); ++row) {
+            if (m_rowOfTask.value(visible.at(row).id, -1) != row) {
+                sameRows = false;
+                break;
+            }
+        }
+    }
+    if (sameRows) {
+        onProgressTick();
+        return;
+    }
+
+    m_taskTable->setRowCount(visible.size());
     m_rowOfTask.clear();
-    for (int row = 0; row < tasks.size(); ++row) {
-        const TransferTask &t = tasks.at(row);
+    for (int row = 0; row < visible.size(); ++row) {
+        const TransferTask &t = visible.at(row);
         m_rowOfTask.insert(t.id, row);
         QString prefix = (t.kind == TransferTask::Upload) ? "↑ " : "↓ ";
         QTableWidgetItem *nameItem = new QTableWidgetItem(prefix + t.name);
@@ -1342,7 +1392,7 @@ void MainWindow::setTaskFilter(TaskFilter f) {
     apply(m_filterDoneBtn, f == FilterDone);
     apply(m_filterFailedBtn, f == FilterFailed);
     apply(m_filterCanceledBtn, f == FilterCanceled);
-    onProgressTick();
+    rebuildTransferTable();
 }
 
 void MainWindow::onProgressTick() {
@@ -1351,22 +1401,15 @@ void MainWindow::onProgressTick() {
     int active = 0, done = 0, failed = 0, canceled = 0;
     double totalSpeed = 0.0;
     for (const TransferTask &t : tasks) {
-        int row = m_rowOfTask.value(t.id, -1);
-        if (row >= 0) {
-            bool show = true;
-            if (m_taskFilter == FilterActive)
-                show = (t.state == TransferTask::Waiting || t.state == TransferTask::Running || t.state == TransferTask::Paused);
-            else if (m_taskFilter == FilterDone) show = (t.state == TransferTask::Done);
-            else if (m_taskFilter == FilterFailed) show = (t.state == TransferTask::Failed);
-            else if (m_taskFilter == FilterCanceled) show = (t.state == TransferTask::Canceled);
-            if (m_taskTable->isRowHidden(row) == show) m_taskTable->setRowHidden(row, !show);
-        }
-        QProgressBar *bar = row >= 0 ? qobject_cast<QProgressBar *>(m_taskTable->cellWidget(row, 2)) : nullptr;
-        QLabel *speedLbl = row >= 0 ? qobject_cast<QLabel *>(m_taskTable->cellWidget(row, 3)) : nullptr;
-        QLabel *statusLbl = row >= 0 ? qobject_cast<QLabel *>(m_taskTable->cellWidget(row, 4)) : nullptr;
-        QWidget *opCell = row >= 0 ? m_taskTable->cellWidget(row, 5) : nullptr;
-        QPushButton *primaryBtn = opCell ? opCell->findChild<QPushButton *>("taskPrimaryBtn") : nullptr;
-        QPushButton *cancelBtn = opCell ? opCell->findChild<QPushButton *>("taskCancelBtn") : nullptr;
+        const bool activeLike = (t.state == TransferTask::Waiting || t.state == TransferTask::Running ||
+                                 t.state == TransferTask::Paused);
+        if (activeLike) ++active;
+        else if (t.state == TransferTask::Done) ++done;
+        else if (t.state == TransferTask::Failed) ++failed;
+        else if (t.state == TransferTask::Canceled) ++canceled;
+
+        const int row = m_rowOfTask.value(t.id, -1);
+        if (row < 0 && t.state != TransferTask::Running) continue;
 
         if (!m_lastTickMs.contains(t.id)) {
             m_lastTickMs.insert(t.id, now);
@@ -1388,9 +1431,18 @@ void MainWindow::onProgressTick() {
             } else {
                 spd = m_speedSmoothed.value(t.id, 0.0);
             }
+            totalSpeed += spd;
         }
         m_lastDone.insert(t.id, t.done);
         m_lastTickMs.insert(t.id, now);
+        if (row < 0) continue;
+
+        QProgressBar *bar = qobject_cast<QProgressBar *>(m_taskTable->cellWidget(row, 2));
+        QLabel *speedLbl = qobject_cast<QLabel *>(m_taskTable->cellWidget(row, 3));
+        QLabel *statusLbl = qobject_cast<QLabel *>(m_taskTable->cellWidget(row, 4));
+        QWidget *opCell = m_taskTable->cellWidget(row, 5);
+        QPushButton *primaryBtn = opCell ? opCell->findChild<QPushButton *>("taskPrimaryBtn") : nullptr;
+        QPushButton *cancelBtn = opCell ? opCell->findChild<QPushButton *>("taskCancelBtn") : nullptr;
 
         if (bar) {
             int phasePermille = 0;
@@ -1403,12 +1455,13 @@ void MainWindow::onProgressTick() {
                 else overallPermille = kFirstPhaseWeight + phasePermille * (1000 - kFirstPhaseWeight) / 1000;
             }
             if (t.state == TransferTask::Done) overallPermille = 1000;
-            bar->setValue(overallPermille);
+            if (bar->value() != overallPermille) bar->setValue(overallPermille);
             if (bar->format() != "%p%") bar->setFormat("%p%");
         }
         if (speedLbl) {
             bool running = (t.state == TransferTask::Running);
-            speedLbl->setText(running && spd > 0.5 ? humanSize((qint64)spd) + "/s" : "—");
+            QString txt = running && spd > 0.5 ? humanSize((qint64)spd) + "/s" : "—";
+            if (speedLbl->text() != txt) speedLbl->setText(txt);
         }
         if (statusLbl) {
             int phasePct = 0;
@@ -1435,15 +1488,17 @@ void MainWindow::onProgressTick() {
                 } else {
                     if (ph.startsWith("继续上传")) ph = "继续上传";
                     else if (ph.startsWith("继续下载")) ph = "继续下载";
-                    if (ph == "获取下载链接") st = ph;
+                    if (ph == "获取下载链接" || ph.startsWith("失败重试") || ph.startsWith("传输无响应"))
+                        st = ph;
                     else st = QString("%1(%2%)").arg(ph).arg(phasePct);
                 }
             }
-            statusLbl->setText(st);
-            statusLbl->setToolTip(t.error);
-            if (t.state == TransferTask::Failed) statusLbl->setStyleSheet("color:#d93025;");
-            else if (t.state == TransferTask::Done) statusLbl->setStyleSheet("color:#12a150;");
-            else statusLbl->setStyleSheet("");
+            if (statusLbl->text() != st) statusLbl->setText(st);
+            if (statusLbl->toolTip() != t.error) statusLbl->setToolTip(t.error);
+            QString style;
+            if (t.state == TransferTask::Failed) style = "color:#d93025;";
+            else if (t.state == TransferTask::Done) style = "color:#12a150;";
+            if (statusLbl->styleSheet() != style) statusLbl->setStyleSheet(style);
         }
         if (primaryBtn) {
             QString txt;
@@ -1456,15 +1511,8 @@ void MainWindow::onProgressTick() {
         if (cancelBtn) {
             bool showCancel = (t.state == TransferTask::Waiting || t.state == TransferTask::Running ||
                                t.state == TransferTask::Paused);
-            if (cancelBtn->isVisible() != showCancel) cancelBtn->setVisible(showCancel);
+            if (cancelBtn->isVisibleTo(opCell) != showCancel) cancelBtn->setVisible(showCancel);
         }
-        if (t.state == TransferTask::Waiting || t.state == TransferTask::Running ||
-            t.state == TransferTask::Paused) {
-            ++active;
-            if (t.state == TransferTask::Running) totalSpeed += spd;
-        } else if (t.state == TransferTask::Done) ++done;
-        else if (t.state == TransferTask::Failed) ++failed;
-        else if (t.state == TransferTask::Canceled) ++canceled;
     }
     if (m_filterActiveBtn) m_filterActiveBtn->setText(QString("进行中 %1").arg(active));
     if (m_filterDoneBtn) m_filterDoneBtn->setText(QString("已完成 %1").arg(done));

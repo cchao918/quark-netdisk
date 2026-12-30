@@ -45,7 +45,8 @@ public:
 public slots:
     void onJobFinished(const QString &groupId, bool ok, const QString &error, bool executed,
                        bool changed, int toUpload, int toDelete, int toMkdir,
-                       qint64 uploadBytes, int doneUploads, int failedUploads);
+                       qint64 uploadBytes, int doneUploads, int failedUploads,
+                       int skippedUnreadable = 0);
 
 signals:
     void groupsChanged();

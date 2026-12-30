@@ -22,6 +22,7 @@
 #include <cstring>
 #include <mutex>
 #include <QElapsedTimer>
+#include <QTimer>
 
 struct UploadSession {
     QString sourcePath;
@@ -209,12 +210,23 @@ public:
         };
         auto stopped = [&]() -> bool {
             if (!canceled()) return false;
+            if (mgr.consumeStalledAbort(id)) {
+                mgr.failOrAutoRetry(id, "传输超时，已自动重试");
+                return true;
+            }
             if (pausedNow()) pauseNow(); else cancelNow();
             return true;
         };
         auto fail = [&](const QString &e) {
-            if (canceled()) { if (pausedNow()) pauseNow(); else cancelNow(); return; }
-            mgr.setFailed(id, e);
+            if (canceled()) {
+                if (mgr.consumeStalledAbort(id)) {
+                    mgr.failOrAutoRetry(id, e.isEmpty() ? "传输超时" : e);
+                    return;
+                }
+                if (pausedNow()) pauseNow(); else cancelNow();
+                return;
+            }
+            mgr.failOrAutoRetry(id, e);
         };
 
         mgr.setRunning(id);
@@ -643,6 +655,27 @@ public:
     }
 };
 
+class PrepareSingleUploadJob : public QRunnable {
+public:
+    QString localPath;
+    QString parentFid;
+    QString displayName;
+    PrepareSingleUploadJob() { setAutoDelete(true); }
+    void run() override {
+        lowerCurrentThreadPriority();
+        TransferManager &mgr = TransferManager::instance();
+        QFileInfo fi(localPath);
+        if (!fi.exists() || !fi.isFile()) return;
+        QString lp = fi.absoluteFilePath();
+        QString remoteName = mgr.reserveRemoteFileName(parentFid, fi.fileName());
+        QString pf = parentFid;
+        QString dn = displayName;
+        QMetaObject::invokeMethod(&mgr, [lp, pf, remoteName, dn]() {
+            TransferManager::instance().enqueueUploadFileExact(lp, pf, remoteName, dn);
+        }, Qt::QueuedConnection);
+    }
+};
+
 class PrepareDownloadJob : public QRunnable {
 public:
     QVector<QuarkFile> dirs;
@@ -771,8 +804,15 @@ public:
             else mgr.setCanceled(id);
         };
         auto fail = [&](const QString &e) {
-            if (flag->load()) stopState();
-            else mgr.setFailed(id, e);
+            if (flag->load()) {
+                if (mgr.consumeStalledAbort(id)) {
+                    mgr.failOrAutoRetry(id, e.isEmpty() ? "传输超时" : e);
+                    return;
+                }
+                stopState();
+            } else {
+                mgr.failOrAutoRetry(id, e);
+            }
         };
         mgr.setRunning(id);
         if (t.size == 0) {
@@ -843,6 +883,10 @@ public:
         pool.waitForDone();
         ::close(fd);
         if (flag->load()) {
+            if (mgr.consumeStalledAbort(id)) {
+                mgr.failOrAutoRetry(id, "传输超时，已自动重试");
+                return;
+            }
             if (pausedNow()) {
                 mgr.setPaused(id);
                 return;
@@ -855,9 +899,8 @@ public:
         if (sh->failed.load()) {
             QString e;
             { std::lock_guard<std::mutex> lk(sh->errMu); e = sh->error; }
-            QFile::remove(tmpPath);
-            mgr.updateTask(id, [](TransferTask &tt) { tt.doneChunks.clear(); });
-            mgr.setFailed(id, e.isEmpty() ? "下载失败" : e);
+            // 保留 .qkdownloading 与已完成分块，自动重试时从断点继续。
+            mgr.failOrAutoRetry(id, e.isEmpty() ? "下载失败" : e);
             return;
         }
         QFile::remove(t.destPath);
@@ -885,6 +928,10 @@ TransferManager::TransferManager() {
     m_prepPool.setMaxThreadCount(1);
     connect(this, &TransferManager::tasksChanged, this, [this]() { saveTasksState(); },
             Qt::DirectConnection);
+    m_watchdogTimer = new QTimer(this);
+    m_watchdogTimer->setInterval(5000);
+    connect(m_watchdogTimer, &QTimer::timeout, this, &TransferManager::checkStalledTasks);
+    m_watchdogTimer->start();
 }
 
 static QMutex g_tasksStateSaveMutex;
@@ -1309,39 +1356,26 @@ int TransferManager::enqueueUploadFile(const QString &localPath, const QString &
         emit statusMessage("文件不存在：" + localPath);
         return -1;
     }
-    const QString desiredRemoteName = fi.fileName();
+    const QString srcAbs = fi.absoluteFilePath();
     {
         QMutexLocker lk(&m_mutex);
         for (auto it = m_tasks.begin(); it != m_tasks.end(); ++it) {
             const TransferTask &ot = *it;
-            if (ot.kind == TransferTask::Upload && ot.sourcePath == fi.absoluteFilePath() &&
-                ot.remoteParentFid == parentFid && ot.remoteName == desiredRemoteName &&
+            if (ot.kind == TransferTask::Upload && ot.sourcePath == srcAbs &&
+                ot.remoteParentFid == parentFid &&
                 (ot.state == TransferTask::Waiting || ot.state == TransferTask::Running ||
                  ot.state == TransferTask::Paused))
                 return ot.id;
         }
     }
-    TransferTask t;
-    t.kind = TransferTask::Upload;
-    t.name = displayName.isEmpty() ? fi.fileName() : displayName;
-    t.sourcePath = fi.absoluteFilePath();
-    t.remoteParentFid = parentFid;
-    t.remoteName = reserveRemoteFileName(parentFid, desiredRemoteName);
-    t.size = fi.size();
-    t.mime = QMimeDatabase().mimeTypeForFile(fi, QMimeDatabase::MatchExtension).name();
-    if (t.mime.isEmpty()) t.mime = "application/octet-stream";
-    t.phase = "等待中";
-    int id;
-    {
-        QMutexLocker lk(&m_mutex);
-        id = m_nextId++;
-        t.id = id;
-        m_tasks.insert(id, t);
-        m_cancel.insert(id, QSharedPointer<std::atomic<bool>>::create(false));
-    }
-    emit tasksChanged();
-    startJob(id, TransferTask::Upload);
-    return id;
+    // 远端目录列表和重名检查放到工作线程，避免网络慢时卡住界面。
+    PrepareSingleUploadJob *pj = new PrepareSingleUploadJob();
+    pj->localPath = srcAbs;
+    pj->parentFid = parentFid;
+    pj->displayName = displayName;
+    emit statusMessage("正在准备上传：" + fi.fileName());
+    m_prepPool.start(pj);
+    return 0;
 }
 
 void TransferManager::startJob(int id, int kind) {
@@ -1547,8 +1581,11 @@ void TransferManager::resumeTask(int id) {
         it->state = TransferTask::Waiting;
         it->phase = "等待中";
         it->error.clear();
+        it->autoRetryCount = 0;
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
         kind = it->kind;
         m_cancel[id] = QSharedPointer<std::atomic<bool>>::create(false);
+        m_stalledAbort.remove(id);
     }
     emit tasksChanged();
     startJob(id, kind);
@@ -1565,12 +1602,15 @@ void TransferManager::retryTask(int id) {
         t.error.clear();
         t.phase = "等待中";
         t.done = 0;
+        t.autoRetryCount = 0;
+        t.lastActivityMs = QDateTime::currentMSecsSinceEpoch();
         if (t.kind == TransferTask::Download) {
             t.downloadUrl.clear();
             t.doneChunks.clear();
         }
         kind = t.kind;
         m_cancel[id] = QSharedPointer<std::atomic<bool>>::create(false);
+        m_stalledAbort.remove(id);
     }
     emit tasksChanged();
     startJob(id, kind);
@@ -1668,6 +1708,7 @@ void TransferManager::setPaused(int id) {
         m_paused.insert(id);
         it->state = TransferTask::Paused;
         it->phase = "已暂停";
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
     }
     emit tasksChanged();
 }
@@ -1684,6 +1725,7 @@ void TransferManager::markChunkDone(int id, int idx) {
     auto it = m_tasks.find(id);
     if (it == m_tasks.end()) return;
     it->doneChunks.insert(idx);
+    it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 void TransferManager::updateTask(int id, const std::function<void(TransferTask &)> &fn) {
@@ -1691,6 +1733,7 @@ void TransferManager::updateTask(int id, const std::function<void(TransferTask &
     auto it = m_tasks.find(id);
     if (it == m_tasks.end()) return;
     fn(*it);
+    it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 TransferTask TransferManager::taskCopy(int id) {
@@ -1708,6 +1751,7 @@ void TransferManager::addProgress(int id, qint64 delta) {
     auto it = m_tasks.find(id);
     if (it == m_tasks.end()) return;
     it->done = qMax<qint64>(0, it->done + delta);
+    it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 void TransferManager::setDone(int id, qint64 done) {
@@ -1715,6 +1759,7 @@ void TransferManager::setDone(int id, qint64 done) {
     auto it = m_tasks.find(id);
     if (it == m_tasks.end()) return;
     it->done = done;
+    it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 void TransferManager::setPhase(int id, const QString &phase) {
@@ -1722,6 +1767,7 @@ void TransferManager::setPhase(int id, const QString &phase) {
     auto it = m_tasks.find(id);
     if (it == m_tasks.end()) return;
     it->phase = phase;
+    it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 void TransferManager::setRunning(int id) {
@@ -1731,6 +1777,7 @@ void TransferManager::setRunning(int id) {
         if (it == m_tasks.end()) return;
         it->state = TransferTask::Running;
         if (it->phase.isEmpty() || it->phase == "等待中") it->phase = "准备中";
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
     }
     emit tasksChanged();
 }
@@ -1743,8 +1790,79 @@ void TransferManager::setDoneState(int id, const QString &phase, const QString &
         it->state = TransferTask::Done;
         it->phase = phase;
         it->error = error;
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
     }
     emit tasksChanged();
+}
+
+void TransferManager::failOrAutoRetry(int id, const QString &error) {
+    int kind = -1;
+    int retryNo = 0;
+    bool willRetry = false;
+    {
+        QMutexLocker lk(&m_mutex);
+        auto it = m_tasks.find(id);
+        if (it == m_tasks.end()) return;
+        if (it->state == TransferTask::Canceled || it->state == TransferTask::Paused ||
+            it->state == TransferTask::Done)
+            return;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (it->autoRetryCount < 2) {
+            ++it->autoRetryCount;
+            retryNo = it->autoRetryCount;
+            it->state = TransferTask::Waiting;
+            it->phase = QString("失败重试 %1/2").arg(retryNo);
+            it->error = error;
+            it->lastActivityMs = now;
+            if (it->kind == TransferTask::Download) it->downloadUrl.clear();
+            kind = it->kind;
+            m_cancel[id] = QSharedPointer<std::atomic<bool>>::create(false);
+            m_stalledAbort.remove(id);
+            willRetry = true;
+        } else {
+            it->state = TransferTask::Failed;
+            it->phase = "失败";
+            it->error = error;
+            it->lastActivityMs = now;
+            m_stalledAbort.remove(id);
+        }
+    }
+    emit tasksChanged();
+    if (willRetry) {
+        QTimer::singleShot(1500 * retryNo, this, [this, id, kind]() {
+            TransferTask t = taskCopy(id);
+            if (t.id != 0 && t.state == TransferTask::Waiting) startJob(id, kind);
+        });
+    }
+}
+
+bool TransferManager::consumeStalledAbort(int id) {
+    QMutexLocker lk(&m_mutex);
+    return m_stalledAbort.remove(id) > 0;
+}
+
+void TransferManager::checkStalledTasks() {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const qint64 kStallMs = 240000; // 4 分钟完全没有进度才视为传输线程卡死
+    bool any = false;
+    {
+        QMutexLocker lk(&m_mutex);
+        for (auto it = m_tasks.begin(); it != m_tasks.end(); ++it) {
+            TransferTask &t = *it;
+            if (t.state != TransferTask::Running) continue;
+            if (m_paused.contains(t.id)) continue;
+            if (t.lastActivityMs <= 0 || now - t.lastActivityMs <= kStallMs) continue;
+            m_stalledAbort.insert(t.id);
+            if (m_cancel.contains(t.id)) m_cancel[t.id]->store(true);
+            t.phase = "传输无响应，正在中断重试";
+            t.lastActivityMs = now;
+            any = true;
+        }
+    }
+    if (any) {
+        emit tasksChanged();
+        emit statusMessage("检测到传输长时间无响应，已自动中断并重试");
+    }
 }
 
 void TransferManager::setFailed(int id, const QString &error) {
@@ -1755,6 +1873,7 @@ void TransferManager::setFailed(int id, const QString &error) {
         it->state = TransferTask::Failed;
         it->phase = "失败";
         it->error = error;
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
     }
     emit tasksChanged();
     emit statusMessage("传输失败：" + error);
@@ -1767,6 +1886,7 @@ void TransferManager::setCanceled(int id) {
         if (it == m_tasks.end()) return;
         it->state = TransferTask::Canceled;
         it->phase = "已取消";
+        it->lastActivityMs = QDateTime::currentMSecsSinceEpoch();
     }
     emit tasksChanged();
 }

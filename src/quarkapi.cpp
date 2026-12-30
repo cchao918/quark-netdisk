@@ -149,6 +149,9 @@ HttpResult httpDo(const QString &method, const QString &url, const QStringList &
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)timeoutSec);
+    // 防止网络静默卡死：连续 45 秒低于 1KB/s 直接中断，交给上层自动重试。
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 45L);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
@@ -183,6 +186,7 @@ HttpResult httpDo(const QString &method, const QString &url, const QStringList &
     CURLcode cc = curl_easy_perform(curl);
     if (cc != CURLE_OK) {
         if (cc == CURLE_ABORTED_BY_CALLBACK) res.err = "已取消";
+        else if (cc == CURLE_OPERATION_TIMEDOUT) res.err = "网络超时";
         else res.err = QString::fromUtf8(errBuf[0] ? errBuf : curl_easy_strerror(cc));
     }
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &res.status);
@@ -597,7 +601,8 @@ bool QuarkApi::uploadPart(const PreInfo &pre, const QString &mime, int partNumbe
         "x-oss-date: " + ts,
         "x-oss-user-agent: " + ossUa,
     };
-    HttpResult r = httpDo("PUT", url.toString(), headers, nullptr, 0, true, nullptr, &rctx, (curl_off_t)len, &pctx);
+    const int partTimeout = (int)qBound<qint64>(180, len / 16384 + 120, 3600);
+    HttpResult r = httpDo("PUT", url.toString(), headers, nullptr, partTimeout, true, nullptr, &rctx, (curl_off_t)len, &pctx);
     fclose(fp);
     if (!r.err.isEmpty()) { err = r.err; return false; }
     if (r.status != 200) {
@@ -714,7 +719,8 @@ bool QuarkApi::downloadRange(const QString &url, qint64 offset, qint64 len, int 
         "User-Agent: " + quarkUa(),
         "Range: " + range,
     };
-    HttpResult r = httpDo("GET", url, headers, nullptr, 0, true, &wctx, nullptr, -1, &pctx);
+    const int rangeTimeout = (int)qBound<qint64>(180, len / 16384 + 120, 3600);
+    HttpResult r = httpDo("GET", url, headers, nullptr, rangeTimeout, true, &wctx, nullptr, -1, &pctx);
     if (!r.err.isEmpty()) { err = r.err; return false; }
     if (r.status == 200 && offset > 0) { err = "下载服务器不支持分段请求"; return false; }
     if (r.status != 200 && r.status != 206) { err = QString("下载失败（HTTP %1）").arg(r.status); return false; }
