@@ -123,12 +123,18 @@ struct SlistGuard {
     }
 };
 
+CURL *threadCurl() {
+    static thread_local CURL *c = curl_easy_init();
+    return c;
+}
+
 HttpResult httpDo(const QString &method, const QString &url, const QStringList &headers, const QByteArray *body,
                   int timeoutSec, bool follow = true, WriteCtx *wctxOverride = nullptr,
                   ReadCtx *rctx = nullptr, curl_off_t uploadSize = -1, ProgressCtx *pctx = nullptr) {
     HttpResult res;
-    CURL *curl = curl_easy_init();
+    CURL *curl = threadCurl();
     if (!curl) { res.err = "初始化网络组件失败"; return res; }
+    curl_easy_reset(curl);
     char errBuf[CURL_ERROR_SIZE] = {0};
     WriteCtx wctx;
     QByteArray *bodyBuf = &res.body;
@@ -143,6 +149,7 @@ HttpResult httpDo(const QString &method, const QString &url, const QStringList &
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)timeoutSec);
+    curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, follow ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errBuf);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
@@ -182,7 +189,6 @@ HttpResult httpDo(const QString &method, const QString &url, const QStringList &
     res.setCookies = hctx.setCookies;
     res.etag = hctx.etag;
     if (wctxOverride && wctxOverride->overflow) res.err = "响应内容过大";
-    curl_easy_cleanup(curl);
     return res;
 }
 

@@ -44,6 +44,17 @@ static QString uploadSessionPath(const QString &cachePath) {
     return cachePath + ".session.json";
 }
 
+static QString directSessionDir() {
+    return AppConfig::configDir() + "/upload_sessions";
+}
+
+static QString directSessionPath(const QString &sourcePath, const QString &parentFid,
+                                 const QString &remoteName) {
+    const QString key = sourcePath + "|" + parentFid + "|" + remoteName;
+    const QString h = QString::fromLatin1(QCryptographicHash::hash(key.toUtf8(), QCryptographicHash::Md5).toHex());
+    return directSessionDir() + "/" + h + ".json";
+}
+
 static QJsonObject preToJson(const PreInfo &p) {
     QJsonObject o;
     o["taskId"] = p.taskId; o["uploadId"] = p.uploadId; o["objKey"] = p.objKey;
@@ -64,8 +75,8 @@ static PreInfo preFromJson(const QJsonObject &o) {
     return p;
 }
 
-static bool saveUploadSession(const UploadSession &s) {
-    if (s.cachePath.isEmpty()) return false;
+static bool saveUploadSessionTo(const QString &filePath, const UploadSession &s) {
+    if (filePath.isEmpty()) return false;
     QJsonObject o;
     o["version"] = 1;
     o["sourcePath"] = s.sourcePath;
@@ -84,10 +95,16 @@ static bool saveUploadSession(const UploadSession &s) {
     for (const QString &e : s.etags) arr.append(e);
     o["etags"] = arr;
     o["committed"] = s.committed;
-    QSaveFile f(uploadSessionPath(s.cachePath));
+    QDir().mkpath(QFileInfo(filePath).absolutePath());
+    QSaveFile f(filePath);
     if (!f.open(QIODevice::WriteOnly)) return false;
     f.write(QJsonDocument(o).toJson(QJsonDocument::Compact));
     return f.commit();
+}
+
+static bool saveUploadSession(const UploadSession &s) {
+    if (s.cachePath.isEmpty()) return false;
+    return saveUploadSessionTo(uploadSessionPath(s.cachePath), s);
 }
 
 static bool loadUploadSession(const QString &filePath, UploadSession &s) {
@@ -148,8 +165,29 @@ public:
         bool sessionLoaded = false;
         auto canceled = [&]() { return flag->load(); };
         auto pausedNow = [&]() { return mgr.isPaused(id); };
+        auto directSessionFile = [&]() {
+            return directSessionPath(QFileInfo(t.sourcePath).absoluteFilePath(),
+                                     t.remoteParentFid, t.remoteName);
+        };
+        auto saveSession = [&]() -> bool {
+            if (cfg.useCache) {
+                if (session.cachePath.isEmpty()) session.cachePath = t.cachePath;
+                return saveUploadSession(session);
+            }
+            return saveUploadSessionTo(directSessionFile(), session);
+        };
+        auto removeSessionFile = [&]() {
+            if (cfg.useCache) {
+                if (!session.cachePath.isEmpty()) QFile::remove(uploadSessionPath(session.cachePath));
+                return;
+            }
+            QFile::remove(directSessionFile());
+        };
         auto cleanupCache = [&]() {
-            if (!cfg.useCache) return;
+            if (!cfg.useCache) {
+                QFile::remove(directSessionFile());
+                return;
+            }
             if (!uploadPath.isEmpty() && t.cachePath.isEmpty()) QFile::remove(uploadPath);
             if (!t.cachePath.isEmpty()) {
                 QFile::remove(uploadSessionPath(t.cachePath));
@@ -163,7 +201,7 @@ public:
             mgr.setCanceled(id);
         };
         auto pauseNow = [&]() {
-            if (t.cachePath.isEmpty()) {
+            if (cfg.useCache && t.cachePath.isEmpty()) {
                 cleanupCache();
                 if (!uploadPath.isEmpty()) QFile::remove(uploadPath);
             }
@@ -200,6 +238,29 @@ public:
                 && s.remoteParentFid == t.remoteParentFid && s.remoteName == t.remoteName) {
                 session = s;
                 sessionLoaded = true;
+            }
+        } else if (!cfg.useCache) {
+            UploadSession s;
+            QString dsPath = directSessionPath(sourceAbs, t.remoteParentFid, t.remoteName);
+            if (loadUploadSession(dsPath, s) && s.sourcePath == sourceAbs && s.size == t.size
+                && s.sourceSize == t.size
+                && (s.sourceMtimeMs == 0 || s.sourceMtimeMs == sourceMtime)
+                && s.remoteParentFid == t.remoteParentFid && s.remoteName == t.remoteName
+                && !s.md5.isEmpty() && !s.sha1.isEmpty()) {
+                session = s;
+                sessionLoaded = true;
+                t.md5 = s.md5;
+                t.sha1 = s.sha1;
+                haveHashes = true;
+                pathOk = true;
+                QString m5 = t.md5, s1 = t.sha1;
+                mgr.updateTask(id, [&](TransferTask &tt) { tt.md5 = m5; tt.sha1 = s1; });
+                if (s.hasPre && s.pre.partSize > 0) {
+                    int partsTot = (int)((t.size + s.pre.partSize - 1) / s.pre.partSize);
+                    qint64 doneBytes = qMin<qint64>(t.size, (qint64)s.etags.size() * s.pre.partSize);
+                    mgr.setDone(id, doneBytes);
+                    if (s.etags.size() < partsTot) mgr.setPhase(id, "继续上传");
+                }
             }
         }
 
@@ -363,11 +424,12 @@ public:
             mgr.updateTask(id, [&](TransferTask &tt) {
                 tt.md5 = md5hex; tt.sha1 = sha1hex; tt.cachePath = storedCache;
             });
+            mgr.setDone(id, 0);
         }
 
         QString mime = session.mime;
         if (mime.isEmpty()) mime = t.mime.isEmpty() ? QString("application/octet-stream") : t.mime;
-        if (cfg.useCache && !sessionLoaded) {
+        if (!sessionLoaded) {
             session = UploadSession();
             session.sourcePath = sourceAbs;
             session.sourceSize = t.size;
@@ -378,9 +440,9 @@ public:
             session.md5 = t.md5;
             session.sha1 = t.sha1;
             session.mime = mime;
-            session.cachePath = t.cachePath;
-            saveUploadSession(session);
-        } else if (cfg.useCache) {
+            session.cachePath = cfg.useCache ? t.cachePath : QString();
+            saveSession();
+        } else {
             session.mime = mime;
         }
 
@@ -390,7 +452,7 @@ public:
         PreInfo pre;
         QStringList etags;
         bool needFreshSetup = true;
-        if (cfg.useCache && session.hasPre && session.pre.partSize > 0
+        if (session.hasPre && session.pre.partSize > 0
             && !session.pre.taskId.isEmpty() && !session.pre.uploadId.isEmpty()
             && !session.pre.objKey.isEmpty() && !session.pre.uploadUrl.isEmpty() && t.size > 0) {
             pre = session.pre;
@@ -427,13 +489,11 @@ public:
                 etags.clear();
                 committed = false;
                 resumed = false;
-                if (cfg.useCache) {
-                    session.hasPre = true;
-                    session.pre = pre;
-                    session.etags.clear();
-                    session.committed = false;
-                    saveUploadSession(session);
-                }
+                session.hasPre = true;
+                session.pre = pre;
+                session.etags.clear();
+                session.committed = false;
+                saveSession();
                 needFreshSetup = false;
             }
 
@@ -478,13 +538,11 @@ public:
                         return;
                     }
                     etags << etag;
-                    if (cfg.useCache) {
-                        session.etags = etags;
-                        saveUploadSession(session);
-                    }
+                    session.etags = etags;
+                    saveSession();
                 }
                 if (broke) {
-                    if (cfg.useCache) QFile::remove(uploadSessionPath(session.cachePath));
+                    removeSessionFile();
                     resumed = false;
                     needFreshSetup = true;
                     mgr.setDone(id, 0);
@@ -494,7 +552,7 @@ public:
                 mgr.setPhase(id, "合并中");
                 if (!api.uploadCommit(pre, etags, err)) {
                     if (resumed && freshAttempt == 0 && sessionErrorInvalid(err)) {
-                        if (cfg.useCache) QFile::remove(uploadSessionPath(session.cachePath));
+                        removeSessionFile();
                         resumed = false;
                         needFreshSetup = true;
                         mgr.setDone(id, 0);
@@ -504,18 +562,16 @@ public:
                     return;
                 }
                 committed = true;
-                if (cfg.useCache) {
-                    session.etags = etags;
-                    session.committed = true;
-                    saveUploadSession(session);
-                }
+                session.etags = etags;
+                session.committed = true;
+                saveSession();
             }
 
             if (stopped()) return;
             mgr.setPhase(id, "完成中");
             if (!api.uploadFinish(pre, err)) {
                 if (resumed && freshAttempt == 0 && sessionErrorInvalid(err)) {
-                    if (cfg.useCache) QFile::remove(uploadSessionPath(session.cachePath));
+                    removeSessionFile();
                     resumed = false;
                     committed = false;
                     needFreshSetup = true;
@@ -911,7 +967,28 @@ int TransferManager::restoreTasksState() {
             if (t.kind == TransferTask::Upload) {
                 QFileInfo srcInfo(t.sourcePath);
                 if (!srcInfo.exists() || !srcInfo.isFile() || srcInfo.size() != t.size) continue;
-                if (!t.cachePath.isEmpty()) {
+                if (!cfg.useCache) {
+                    t.cachePath.clear();
+                    const QString srcAbs = srcInfo.absoluteFilePath();
+                    const qint64 mtime = srcInfo.lastModified().toMSecsSinceEpoch();
+                    UploadSession s;
+                    const QString dsPath = directSessionPath(srcAbs, t.remoteParentFid, t.remoteName);
+                    if (!t.md5.isEmpty() && !t.sha1.isEmpty() && loadUploadSession(dsPath, s)
+                        && s.sourcePath == srcAbs && s.size == t.size
+                        && (s.sourceMtimeMs == 0 || s.sourceMtimeMs == mtime)
+                        && s.remoteParentFid == t.remoteParentFid && s.remoteName == t.remoteName
+                        && s.md5 == t.md5 && s.sha1 == t.sha1) {
+                        if (s.hasPre && s.pre.partSize > 0)
+                            t.done = qMin<qint64>(t.size, (qint64)s.etags.size() * s.pre.partSize);
+                        else
+                            t.done = 0;
+                        if (!s.mime.isEmpty()) t.mime = s.mime;
+                    } else {
+                        t.md5.clear();
+                        t.sha1.clear();
+                        t.done = 0;
+                    }
+                } else if (!t.cachePath.isEmpty()) {
                     QFileInfo cacheInfo(t.cachePath);
                     if (!cacheInfo.exists() || !cacheInfo.isFile() || cacheInfo.size() <= 0 ||
                         cacheInfo.size() > t.size) {
@@ -970,7 +1047,7 @@ int TransferManager::restoreTasksState() {
     }
     // 同时接管上次进程遗留的、仍然有效的上传会话（例如异常退出后）
     QDir cd(cfg.cacheDir);
-    if (cd.exists()) {
+    if (cfg.useCache && cd.exists()) {
         const auto sessionFiles = cd.entryInfoList(QStringList() << "*.part.session.json", QDir::Files);
         for (const QFileInfo &fi : sessionFiles) {
             UploadSession s;
@@ -1002,6 +1079,40 @@ int TransferManager::restoreTasksState() {
             if (seenKeys.contains(key)) continue;
             seenKeys.insert(key);
             restored.append(t);
+        }
+    }
+    if (!cfg.useCache) {
+        QDir dsDir(directSessionDir());
+        if (dsDir.exists()) {
+            const auto sessionFiles = dsDir.entryInfoList(QStringList() << "*.json", QDir::Files);
+            for (const QFileInfo &fi : sessionFiles) {
+                UploadSession s;
+                if (!loadUploadSession(fi.absoluteFilePath(), s)) continue;
+                if (s.sourcePath.isEmpty() || s.remoteName.isEmpty() || s.size <= 0) continue;
+                QFileInfo srcInfo(s.sourcePath);
+                if (!srcInfo.exists() || !srcInfo.isFile() || srcInfo.size() != s.size) continue;
+                if (s.sourceSize != s.size) continue;
+                if (s.sourceMtimeMs > 0 && srcInfo.lastModified().toMSecsSinceEpoch() != s.sourceMtimeMs) continue;
+                if (s.md5.isEmpty() || s.sha1.isEmpty()) continue;
+                TransferTask t;
+                t.kind = TransferTask::Upload;
+                t.name = s.remoteName;
+                t.sourcePath = s.sourcePath;
+                t.remoteParentFid = s.remoteParentFid;
+                t.remoteName = s.remoteName;
+                t.size = s.size;
+                t.md5 = s.md5;
+                t.sha1 = s.sha1;
+                t.mime = s.mime;
+                if (s.hasPre && s.pre.partSize > 0)
+                    t.done = qMin<qint64>(t.size, (qint64)s.etags.size() * s.pre.partSize);
+                t.state = TransferTask::Paused;
+                t.phase = "已暂停";
+                QString key = taskKey(t);
+                if (seenKeys.contains(key)) continue;
+                seenKeys.insert(key);
+                restored.append(t);
+            }
         }
     }
     if (restored.isEmpty()) return 0;
@@ -1369,7 +1480,7 @@ void TransferManager::enqueuePreparedDownloadFiles(const QVector<PreparedDownloa
 }
 
 void TransferManager::cancelTask(int id) {
-    QString cacheToRemove, tmpToRemove;
+    QString cacheToRemove, tmpToRemove, directSessionToRemove;
     {
         QMutexLocker lk(&m_mutex);
         auto it = m_tasks.find(id);
@@ -1386,8 +1497,12 @@ void TransferManager::cancelTask(int id) {
             m_paused.remove(id);
             t.state = TransferTask::Canceled;
             t.phase = "已取消";
-            if (t.kind == TransferTask::Upload) cacheToRemove = t.cachePath;
-            else tmpToRemove = t.destPath + ".qkdownloading";
+            if (t.kind == TransferTask::Upload) {
+                cacheToRemove = t.cachePath;
+                if (cacheToRemove.isEmpty() && !t.sourcePath.isEmpty())
+                    directSessionToRemove = directSessionPath(QFileInfo(t.sourcePath).absoluteFilePath(),
+                                                              t.remoteParentFid, t.remoteName);
+            } else tmpToRemove = t.destPath + ".qkdownloading";
             t.doneChunks.clear();
             t.cachePath.clear();
         } else {
@@ -1398,6 +1513,7 @@ void TransferManager::cancelTask(int id) {
         QFile::remove(uploadSessionPath(cacheToRemove));
         QFile::remove(cacheToRemove);
     }
+    if (!directSessionToRemove.isEmpty()) QFile::remove(directSessionToRemove);
     if (!tmpToRemove.isEmpty()) QFile::remove(tmpToRemove);
     emit tasksChanged();
 }
@@ -1461,12 +1577,16 @@ void TransferManager::retryTask(int id) {
 }
 
 void TransferManager::removeTask(int id) {
-    QString cachePath, tmpPath;
+    QString cachePath, tmpPath, directSession;
     {
         QMutexLocker lk(&m_mutex);
         if (!m_tasks.contains(id)) return;
         if (m_cancel.contains(id)) m_cancel[id]->store(true);
         cachePath = m_tasks[id].cachePath;
+        if (m_tasks[id].kind == TransferTask::Upload && cachePath.isEmpty() &&
+            !m_tasks[id].sourcePath.isEmpty())
+            directSession = directSessionPath(QFileInfo(m_tasks[id].sourcePath).absoluteFilePath(),
+                                              m_tasks[id].remoteParentFid, m_tasks[id].remoteName);
         if (m_tasks[id].kind == TransferTask::Download && !m_tasks[id].destPath.isEmpty())
             tmpPath = m_tasks[id].destPath + ".qkdownloading";
         m_paused.remove(id);
@@ -1477,12 +1597,13 @@ void TransferManager::removeTask(int id) {
         QFile::remove(uploadSessionPath(cachePath));
         QFile::remove(cachePath);
     }
+    if (!directSession.isEmpty()) QFile::remove(directSession);
     if (!tmpPath.isEmpty()) QFile::remove(tmpPath);
     emit tasksChanged();
 }
 
 void TransferManager::removeFinished() {
-    QStringList caches;
+    QStringList caches, directSessions;
     {
         QMutexLocker lk(&m_mutex);
         QList<int> removeIds;
@@ -1490,6 +1611,9 @@ void TransferManager::removeFinished() {
             if (it->state == TransferTask::Done || it->state == TransferTask::Canceled) {
                 removeIds << it.key();
                 if (!it->cachePath.isEmpty()) caches << it->cachePath;
+                else if (it->kind == TransferTask::Upload && !it->sourcePath.isEmpty())
+                    directSessions << directSessionPath(QFileInfo(it->sourcePath).absoluteFilePath(),
+                                                        it->remoteParentFid, it->remoteName);
             }
         }
         for (int id : removeIds) {
@@ -1501,6 +1625,7 @@ void TransferManager::removeFinished() {
         QFile::remove(uploadSessionPath(c));
         QFile::remove(c);
     }
+    for (const QString &ds : directSessions) QFile::remove(ds);
     emit tasksChanged();
 }
 

@@ -15,8 +15,13 @@
 #include <unordered_map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
 #include <atomic>
 #include <algorithm>
+#include <deque>
+#include <set>
+#include <thread>
+#include <utility>
 #include <QFile>
 #include <QFileInfo>
 #include <QDir>
@@ -54,7 +59,32 @@ struct PendingFile {
     std::string cachePath;
     uint64_t ino = 0;
     qint64 size = 0;
+    int writers = 0;
+    std::mutex ioMu;
+    QCryptographicHash hashMd5{QCryptographicHash::Md5};
+    QCryptographicHash hashSha1{QCryptographicHash::Sha1};
+    qint64 hashOffset = 0;
+    bool hashValid = true;
 };
+
+void resetWriteHashLocked(PendingFile &pf) {
+    pf.hashMd5.reset();
+    pf.hashSha1.reset();
+    pf.hashOffset = 0;
+    pf.hashValid = true;
+}
+
+void invalidateWriteHashLocked(PendingFile &pf) {
+    pf.hashMd5.reset();
+    pf.hashSha1.reset();
+    pf.hashOffset = 0;
+    pf.hashValid = false;
+}
+
+void applyTruncateHashLocked(PendingFile &pf, qint64 newSize) {
+    if (newSize == 0) resetWriteHashLocked(pf);
+    else if (!(pf.hashValid && newSize >= pf.hashOffset)) invalidateWriteHashLocked(pf);
+}
 
 struct Handle {
     uint64_t id = 0;
@@ -82,11 +112,26 @@ uint64_t g_cacheSeq = 1;
 QString g_cacheDir;
 
 std::mutex g_blockMu;
+std::condition_variable g_blockCv;
 std::unordered_map<std::string, std::map<qint64, QByteArray>> g_blocks;
 std::list<std::pair<std::string, qint64>> g_lru;
+std::set<std::pair<std::string, qint64>> g_inflight;
 qint64 g_blockBytes = 0;
-const qint64 kBlockSize = 4LL * 1024 * 1024;
-const qint64 kMaxBlockBytes = 96LL * 1024 * 1024;
+const qint64 kBlockSize = 1024LL * 1024;
+const qint64 kMaxBlockBytes = 192LL * 1024 * 1024;
+const int kPrefetchBlocks = 32;
+const int kPrefetchThreads = 32;
+const size_t kMaxPrefetchQueued = 128;
+
+struct PrefetchTask {
+    std::string fid;
+    qint64 totalSize = 0;
+    qint64 idx = 0;
+};
+std::mutex g_pfMu;
+std::condition_variable g_pfCv;
+std::deque<PrefetchTask> g_pfQueue;
+std::set<std::pair<std::string, qint64>> g_pfQueued;
 
 std::mutex g_urlMu;
 std::unordered_map<std::string, UrlEntry> g_urlCache;
@@ -215,7 +260,7 @@ bool getDirListing(const std::string &fid, bool force, std::vector<QuarkFile> &o
     {
         std::lock_guard<std::mutex> lk(g_mu);
         auto it = g_dirCache.find(fid);
-        if (!force && it != g_dirCache.end() && nowMs() - it->second.fetchedMs < 15000) {
+        if (!force && it != g_dirCache.end() && nowMs() - it->second.fetchedMs < 0) {
             out = it->second.entries;
             return true;
         }
@@ -230,6 +275,22 @@ bool getDirListing(const std::string &fid, bool force, std::vector<QuarkFile> &o
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (const QuarkFile &f : entries) registerQuarkEntryLocked(fid, f);
+        {
+            std::set<std::string> freshNames;
+            for (const QuarkFile &f : entries) freshNames.insert(qs(f.name));
+            for (auto &kv : g_pendingByPath) {
+                if (kv.second->parentFid == fid) freshNames.insert(kv.second->name);
+            }
+            for (auto it = g_nodes.begin(); it != g_nodes.end();) {
+                const Node &n = it->second;
+                if (n.parentFid == fid && n.ino != 1 && !freshNames.count(n.name)) {
+                    g_fidToIno.erase(n.fid);
+                    it = g_nodes.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         DirCacheEntry dc;
         dc.fetchedMs = nowMs();
         dc.entries = entries;
@@ -270,6 +331,25 @@ void removeDirCacheEntryLocked(const std::string &parentFid, const std::string &
 }
 
 int lookupChild(const std::string &parentFid, const std::string &name, Node &out) {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (const auto &kv : g_nodes) {
+            const Node &n = kv.second;
+            if (n.parentFid == parentFid && n.name == name) {
+                if (n.fid.rfind("local:", 0) == 0) {
+                    bool active = false;
+                    for (const auto &pk : g_pendingByPath) {
+                        if (pk.second->ino == n.ino && pk.second->parentFid == parentFid &&
+                            pk.second->name == name) { active = true; break; }
+                    }
+                    if (!active) continue;
+                }
+                out = n;
+                return 0;
+            }
+        }
+    }
+    if (name == ".Trash" || name == ".Trash-1000" || name == ".hidden") return -ENOENT;
     for (int attempt = 0; attempt < 2; ++attempt) {
         std::vector<QuarkFile> entries;
         if (!getDirListing(parentFid, attempt > 0, entries)) return -EIO;
@@ -382,22 +462,36 @@ void lruRemove(const std::string &fid, qint64 idx) {
 }
 
 bool readRemoteBlock(const std::string &fid, qint64 totalSize, qint64 blockIdx, QByteArray &out, int &errCode) {
+    const std::pair<std::string, qint64> key{fid, blockIdx};
     {
-        std::lock_guard<std::mutex> lk(g_blockMu);
-        auto fit = g_blocks.find(fid);
-        if (fit != g_blocks.end()) {
-            auto bit = fit->second.find(blockIdx);
-            if (bit != fit->second.end()) {
-                lruRemove(fid, blockIdx);
-                g_lru.push_front({fid, blockIdx});
-                out = bit->second;
-                return true;
+        std::unique_lock<std::mutex> lk(g_blockMu);
+        for (;;) {
+            auto fit = g_blocks.find(fid);
+            if (fit != g_blocks.end()) {
+                auto bit = fit->second.find(blockIdx);
+                if (bit != fit->second.end()) {
+                    lruRemove(fid, blockIdx);
+                    g_lru.push_front({fid, blockIdx});
+                    out = bit->second;
+                    return true;
+                }
             }
+            if (!g_inflight.count(key)) {
+                g_inflight.insert(key);
+                break;
+            }
+            g_blockCv.wait(lk);
         }
     }
     qint64 off = blockIdx * kBlockSize;
     qint64 len = std::min(kBlockSize, totalSize - off);
-    if (off < 0 || len <= 0) { errCode = -EINVAL; return false; }
+    if (off < 0 || len <= 0) {
+        std::lock_guard<std::mutex> lk(g_blockMu);
+        g_inflight.erase(key);
+        g_blockCv.notify_all();
+        errCode = -EINVAL;
+        return false;
+    }
     QByteArray data;
     QString err;
     bool ok = false;
@@ -410,35 +504,91 @@ bool readRemoteBlock(const std::string &fid, qint64 totalSize, qint64 blockIdx, 
             QThread::msleep(300);
         }
     }
-    if (!ok) {
+    if (!ok)
         logMsg("[quarkfs] read block failed fid=%s off=%lld err=%s", fid.c_str(), (long long)off, err.toUtf8().constData());
-        errCode = -EIO;
-        return false;
-    }
     {
         std::lock_guard<std::mutex> lk(g_blockMu);
-        auto &m = g_blocks[fid];
-        if (!m.count(blockIdx)) {
-            m[blockIdx] = data;
-            g_blockBytes += data.size();
-            g_lru.push_front({fid, blockIdx});
-            while (g_blockBytes > kMaxBlockBytes && !g_lru.empty()) {
-                auto back = g_lru.back();
-                g_lru.pop_back();
-                auto fit = g_blocks.find(back.first);
-                if (fit != g_blocks.end()) {
-                    auto bit = fit->second.find(back.second);
-                    if (bit != fit->second.end()) {
-                        g_blockBytes -= bit->second.size();
-                        fit->second.erase(bit);
+        g_inflight.erase(key);
+        if (ok) {
+            auto &m = g_blocks[fid];
+            if (!m.count(blockIdx)) {
+                m[blockIdx] = data;
+                g_blockBytes += data.size();
+                g_lru.push_front({fid, blockIdx});
+                while (g_blockBytes > kMaxBlockBytes && !g_lru.empty()) {
+                    auto back = g_lru.back();
+                    g_lru.pop_back();
+                    auto fit = g_blocks.find(back.first);
+                    if (fit != g_blocks.end()) {
+                        auto bit = fit->second.find(back.second);
+                        if (bit != fit->second.end()) {
+                            g_blockBytes -= bit->second.size();
+                            fit->second.erase(bit);
+                        }
+                        if (fit->second.empty()) g_blocks.erase(fit);
                     }
-                    if (fit->second.empty()) g_blocks.erase(fit);
                 }
             }
         }
+        g_blockCv.notify_all();
+    }
+    if (!ok) {
+        errCode = -EIO;
+        return false;
     }
     out = data;
     return true;
+}
+
+void prefetchWorker() {
+    for (;;) {
+        PrefetchTask t;
+        {
+            std::unique_lock<std::mutex> lk(g_pfMu);
+            g_pfCv.wait(lk, [] { return !g_pfQueue.empty(); });
+            t = std::move(g_pfQueue.front());
+            g_pfQueue.pop_front();
+        }
+        QByteArray data;
+        int ec = 0;
+        readRemoteBlock(t.fid, t.totalSize, t.idx, data, ec);
+        {
+            std::lock_guard<std::mutex> lk(g_pfMu);
+            g_pfQueued.erase({t.fid, t.idx});
+        }
+    }
+}
+
+void enqueuePrefetch(const std::string &fid, qint64 totalSize, qint64 startIdx, int count) {
+    qint64 nBlocks = (totalSize + kBlockSize - 1) / kBlockSize;
+    if (nBlocks <= 1 || startIdx >= nBlocks) return;
+    std::lock_guard<std::mutex> lk(g_pfMu);
+    if (!g_pfQueue.empty() && g_pfQueue.front().fid != fid) {
+        g_pfQueue.clear();
+        g_pfQueued.clear();
+    }
+    if (g_pfQueued.size() >= kMaxPrefetchQueued) return;
+    bool added = false;
+    for (qint64 i = 0; i < count; ++i) {
+        qint64 idx = startIdx + i;
+        if (idx >= nBlocks) break;
+        auto key = std::make_pair(fid, idx);
+        if (g_pfQueued.count(key)) continue;
+        {
+            std::lock_guard<std::mutex> bl(g_blockMu);
+            auto fit = g_blocks.find(fid);
+            if (fit != g_blocks.end() && fit->second.count(idx)) continue;
+            if (g_inflight.count(key)) continue;
+        }
+        g_pfQueued.insert(key);
+        PrefetchTask t;
+        t.fid = fid;
+        t.totalSize = totalSize;
+        t.idx = idx;
+        g_pfQueue.push_back(std::move(t));
+        added = true;
+    }
+    if (added) g_pfCv.notify_all();
 }
 
 bool removePending(const std::string &path) {
@@ -463,24 +613,36 @@ bool removePending(const std::string &path) {
     return true;
 }
 
-bool uploadPendingFile(const PendingFile &pf, std::string &newFidOut, QString &err) {
+bool uploadPendingFile(PendingFile &pf, std::string &newFidOut, QString &err) {
     QuarkApi &api = QuarkApi::instance();
-    QFile f(qstr(pf.cachePath));
-    if (!f.open(QIODevice::ReadOnly)) { err = "无法读取本地暂存文件"; return false; }
-    qint64 size = f.size();
-    QCryptographicHash md5(QCryptographicHash::Md5);
-    QCryptographicHash sha1(QCryptographicHash::Sha1);
-    QByteArray buf;
-    buf.resize(1024 * 1024);
-    while (true) {
-        qint64 n = f.read(buf.data(), buf.size());
-        if (n <= 0) break;
-        md5.addData(buf.constData(), (int)n);
-        sha1.addData(buf.constData(), (int)n);
+    QString md5hex, sha1hex;
+    qint64 size = 0;
+    {
+        std::lock_guard<std::mutex> lk(pf.ioMu);
+        QFile f(qstr(pf.cachePath));
+        if (!f.open(QIODevice::ReadOnly)) { err = "无法读取本地暂存文件"; return false; }
+        size = f.size();
+        if (pf.hashValid && pf.hashOffset == size) {
+            md5hex = QString::fromLatin1(pf.hashMd5.result().toHex());
+            sha1hex = QString::fromLatin1(pf.hashSha1.result().toHex());
+        } else {
+            logMsg("[quarkfs] hash fallback for %s (valid=%d offset=%lld size=%lld)",
+                   pf.path.c_str(), pf.hashValid ? 1 : 0, (long long)pf.hashOffset, (long long)size);
+            QCryptographicHash md5(QCryptographicHash::Md5);
+            QCryptographicHash sha1(QCryptographicHash::Sha1);
+            QByteArray buf;
+            buf.resize(1024 * 1024);
+            while (true) {
+                qint64 n = f.read(buf.data(), buf.size());
+                if (n <= 0) break;
+                md5.addData(buf.constData(), (int)n);
+                sha1.addData(buf.constData(), (int)n);
+            }
+            md5hex = QString::fromLatin1(md5.result().toHex());
+            sha1hex = QString::fromLatin1(sha1.result().toHex());
+        }
+        f.close();
     }
-    f.close();
-    QString md5hex = QString::fromLatin1(md5.result().toHex());
-    QString sha1hex = QString::fromLatin1(sha1.result().toHex());
 
     if (!pf.existingFid.empty() && pf.existingFid.rfind("local:", 0) != 0) {
         QString e;
@@ -605,23 +767,32 @@ namespace {
 
 int flushHandle(const std::shared_ptr<Handle> &h, bool finalClose) {
     if (!h) return 0;
+    if (!h->writable) {
+        if (finalClose) {
+            if (h->fd >= 0) { ::close(h->fd); h->fd = -1; }
+            h->pending.reset();
+        }
+        return 0;
+    }
     if (finalClose) {
-        if (h->pending && h->dirty) {
-            auto pf = h->pending;
-            std::string newFid;
-            QString err;
-            if (!uploadPendingFile(*pf, newFid, err)) {
-                logMsg("[quarkfs] upload %s failed: %s", pf->path.c_str(), err.toUtf8().constData());
-            } else {
+        if (h->pending) {
+            if (h->dirty) {
+                auto pf = h->pending;
+                std::string newFid;
+                QString err;
+                if (!uploadPendingFile(*pf, newFid, err)) {
+                    logMsg("[quarkfs] upload %s failed: %s", pf->path.c_str(), err.toUtf8().constData());
+                    if (h->fd >= 0) { ::close(h->fd); h->fd = -1; }
+                    return -EIO;
+                }
                 pf->fid = newFid;
                 h->fid = newFid;
                 h->dirty = false;
             }
-        }
-        if (h->pending) {
             std::string p = h->pending->path;
+            std::string cachePath = h->pending->cachePath;
             { std::lock_guard<std::mutex> lk(g_mu); g_pendingByPath.erase(p); }
-            if (!h->pending->cachePath.empty()) QFile::remove(qstr(h->pending->cachePath));
+            if (!cachePath.empty()) QFile::remove(qstr(cachePath));
             h->pending.reset();
         }
         if (h->fd >= 0) { ::close(h->fd); h->fd = -1; }
@@ -738,11 +909,19 @@ int fs_open(const char *cpath, struct fuse_file_info *fi) {
                 removePending(path);
                 return -EIO;
             }
+            std::lock_guard<std::mutex> lk(pf->ioMu);
+            invalidateWriteHashLocked(*pf);
         }
         int fd = ::open(pf->cachePath.c_str(), O_CREAT | O_RDWR, 0644);
         if (fd < 0) { if (created) removePending(path); return -errno; }
         if (trunc) {
-            if (ftruncate(fd, 0) != 0) { int e = errno; ::close(fd); return -e; }
+            int te = 0;
+            {
+                std::lock_guard<std::mutex> lk(pf->ioMu);
+                if (ftruncate(fd, 0) != 0) te = errno;
+                else resetWriteHashLocked(*pf);
+            }
+            if (te != 0) { ::close(fd); return -te; }
             std::lock_guard<std::mutex> lk(g_mu);
             pf->size = 0;
             auto nit = g_nodes.find(pf->ino);
@@ -762,7 +941,7 @@ int fs_open(const char *cpath, struct fuse_file_info *fi) {
         h->size = pf->size;
         h->pending = pf;
         uint64_t hid;
-        { std::lock_guard<std::mutex> lk(g_mu); hid = g_nextHandle++; h->id = hid; g_handles[hid] = h; }
+        { std::lock_guard<std::mutex> lk(g_mu); hid = g_nextHandle++; h->id = hid; g_handles[hid] = h; pf->writers++; }
         fi->fh = hid;
         return 0;
     }
@@ -783,6 +962,7 @@ int fs_open(const char *cpath, struct fuse_file_info *fi) {
         h->size = pf->size;
         h->fid = pf->fid;
     } else {
+        if (node.fid.rfind("local:", 0) == 0) return -ENOENT;
         h->fid = node.fid;
         h->size = node.size;
     }
@@ -828,6 +1008,14 @@ int fs_create(const char *cpath, mode_t mode, struct fuse_file_info *fi) {
     }
     int fd = ::open(pf->cachePath.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
     if (fd < 0) { if (created) removePending(path); return -errno; }
+    {
+        std::lock_guard<std::mutex> lk(pf->ioMu);
+        resetWriteHashLocked(*pf);
+        std::lock_guard<std::mutex> glk(g_mu);
+        pf->size = 0;
+        auto nit = g_nodes.find(pf->ino);
+        if (nit != g_nodes.end()) { nit->second.size = 0; nit->second.mtimeMs = nowMs(); }
+    }
     auto h = std::make_shared<Handle>();
     h->path = path;
     h->fd = fd;
@@ -837,7 +1025,7 @@ int fs_create(const char *cpath, mode_t mode, struct fuse_file_info *fi) {
     h->fid = pf->fid;
     h->size = 0;
     uint64_t hid;
-    { std::lock_guard<std::mutex> lk(g_mu); hid = g_nextHandle++; h->id = hid; g_handles[hid] = h; }
+    { std::lock_guard<std::mutex> lk(g_mu); hid = g_nextHandle++; h->id = hid; g_handles[hid] = h; pf->writers++; }
     fi->fh = hid;
     return 0;
 }
@@ -861,6 +1049,7 @@ int fs_read(const char *cpath, char *buf, size_t size, off_t offset, struct fuse
     qint64 cur = offset;
     while (done < want) {
         qint64 idx = cur / kBlockSize;
+        enqueuePrefetch(h->fid, h->size, idx + 1, kPrefetchBlocks);
         qint64 blockStart = idx * kBlockSize;
         qint64 posIn = cur - blockStart;
         QByteArray block;
@@ -880,19 +1069,30 @@ int fs_write(const char *cpath, const char *buf, size_t size, off_t offset, stru
     auto h = getHandle(fi->fh);
     if (!h) return -EBADF;
     if (!h->writable || !h->pending) return -EBADF;
+    auto pf = h->pending;
+    std::lock_guard<std::mutex> ioLk(pf->ioMu);
     ssize_t n = pwrite(h->fd, buf, size, offset);
     if (n < 0) return -errno;
+    if (n > 0 && pf->hashValid) {
+        if ((qint64)offset == pf->hashOffset) {
+            pf->hashMd5.addData(buf, (int)n);
+            pf->hashSha1.addData(buf, (int)n);
+            pf->hashOffset += (qint64)n;
+        } else {
+            invalidateWriteHashLocked(*pf);
+        }
+    }
     h->dirty = true;
     {
         std::lock_guard<std::mutex> lk(g_mu);
-        h->pending->size = std::max<qint64>(h->pending->size, (qint64)offset + (qint64)n);
-        h->size = h->pending->size;
-        auto nit = g_nodes.find(h->pending->ino);
-        if (nit != g_nodes.end()) { nit->second.size = h->pending->size; nit->second.mtimeMs = nowMs(); }
-        auto dit = g_dirCache.find(h->pending->parentFid);
+        pf->size = std::max<qint64>(pf->size, (qint64)offset + (qint64)n);
+        h->size = pf->size;
+        auto nit = g_nodes.find(pf->ino);
+        if (nit != g_nodes.end()) { nit->second.size = pf->size; nit->second.mtimeMs = nowMs(); }
+        auto dit = g_dirCache.find(pf->parentFid);
         if (dit != g_dirCache.end()) {
             for (auto &e : dit->second.entries)
-                if (qs(e.name) == h->pending->name) e.size = h->pending->size;
+                if (qs(e.name) == pf->name) e.size = pf->size;
         }
     }
     return (int)n;
@@ -921,8 +1121,22 @@ int fs_release(const char *path, struct fuse_file_info *fi) {
     }
     if (!h) return 0;
     if (h->pending) {
-        flushHandle(h, true);
-    } else if (h->fd >= 0) {
+        if (h->writable) {
+            int remaining = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (h->pending->writers > 0) --h->pending->writers;
+                remaining = h->pending->writers;
+            }
+            if (remaining > 0) {
+                flushHandle(h, false);
+                if (h->fd >= 0) { ::close(h->fd); h->fd = -1; }
+                return 0;
+            }
+        }
+        return flushHandle(h, true);
+    }
+    if (h->fd >= 0) {
         ::close(h->fd);
         h->fd = -1;
     }
@@ -1024,6 +1238,13 @@ int fs_unlink(const char *cpath) {
                 g_fidToIno.erase(fit);
             }
         }
+        return 0;
+    }
+    if (node.fid.rfind("local:", 0) == 0) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        removeDirCacheEntryLocked(node.parentFid, node.name);
+        g_fidToIno.erase(node.fid);
+        g_nodes.erase(node.ino);
         return 0;
     }
     QString err;
@@ -1205,12 +1426,15 @@ int fs_truncate(const char *cpath, off_t size, struct fuse_file_info *fi) {
     if (fi && fi->fh) {
         auto h = getHandle(fi->fh);
         if (h && h->pending && h->writable) {
+            auto pf = h->pending;
+            std::lock_guard<std::mutex> ioLk(pf->ioMu);
             if (ftruncate(h->fd, size) != 0) return -errno;
+            applyTruncateHashLocked(*pf, (qint64)size);
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                h->pending->size = size;
+                pf->size = size;
                 h->size = size;
-                auto nit = g_nodes.find(h->pending->ino);
+                auto nit = g_nodes.find(pf->ino);
                 if (nit != g_nodes.end()) nit->second.size = size;
             }
             h->dirty = true;
@@ -1250,10 +1474,18 @@ int fs_truncate(const char *cpath, off_t size, struct fuse_file_info *fi) {
             if (created) removePending(path);
             return -EIO;
         }
+        std::lock_guard<std::mutex> lk(pf->ioMu);
+        invalidateWriteHashLocked(*pf);
     }
     int fd = ::open(pf->cachePath.c_str(), O_CREAT | O_RDWR, 0644);
     if (fd < 0) { if (created) removePending(path); return -errno; }
-    if (ftruncate(fd, size) != 0) { int e = errno; ::close(fd); if (created) removePending(path); return -e; }
+    int te = 0;
+    {
+        std::lock_guard<std::mutex> lk(pf->ioMu);
+        if (ftruncate(fd, size) != 0) te = errno;
+        else applyTruncateHashLocked(*pf, (qint64)size);
+    }
+    if (te != 0) { ::close(fd); if (created) removePending(path); return -te; }
     ::close(fd);
     pf->size = (qint64)size;
     std::string newFid;
@@ -1332,11 +1564,19 @@ int fs_utimens(const char *cpath, const struct timespec tv[2], struct fuse_file_
 
 void *fs_init(struct fuse_conn_info *conn, struct fuse_config *cfg) {
     Q_UNUSED(conn);
+    (void)conn;
     cfg->kernel_cache = 0;
-    cfg->entry_timeout = 1.0;
-    cfg->attr_timeout = 1.0;
+    cfg->entry_timeout = 0.0;
+    cfg->attr_timeout = 0.0;
     cfg->negative_timeout = 0.0;
     cfg->use_ino = 1;
+    static bool started = false;
+    if (!started) {
+        started = true;
+        for (int i = 0; i < kPrefetchThreads; ++i) {
+            std::thread(prefetchWorker).detach();
+        }
+    }
     return nullptr;
 }
 

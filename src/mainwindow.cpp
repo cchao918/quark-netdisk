@@ -1061,7 +1061,7 @@ void MainWindow::openSettings() {
     form->setSpacing(10);
     form->setLabelAlignment(Qt::AlignRight);
 
-    QCheckBox *useCache = new QCheckBox("上传前先写入本地磁盘中转缓存（避免占用内存，失败可重试）");
+    QCheckBox *useCache = new QCheckBox("上传前先写入本地磁盘中转缓存（不勾选则 NFS 直传：校验哈希后直接读源文件上传，节省磁盘空间）");
     useCache->setChecked(cfg.useCache);
     form->addRow("中转缓存：", useCache);
 
@@ -1102,7 +1102,8 @@ void MainWindow::openSettings() {
     lay->addLayout(form);
 
     QLabel *hint = new QLabel(
-        "上传流程：本地磁盘中转缓存（同时计算 MD5/SHA1）→ 秒传或分片直传夸克服务器，不经过 OpenList 内存缓存。\n"
+        "上传流程：勾选中转缓存时先复制到本地缓存并同时计算 MD5/SHA1，再秒传或分片直传夸克服务器；\n"
+        "不勾选则为直传模式：先读取源文件校验 MD5/SHA1（用于秒传校验），再直接从源文件顺序分片上传，不复制 17GB 缓存到本地磁盘。\n"
         "夸克服务端要求单个文件的分片按顺序上传（单文件单连接），多个文件可同时并行上传；\n"
         "“同时上传文件数”就是并行连接数，可按带宽调整（建议 4–12）。", &dlg);
     hint->setWordWrap(true);
@@ -1392,17 +1393,52 @@ void MainWindow::onProgressTick() {
         m_lastTickMs.insert(t.id, now);
 
         if (bar) {
-            int pct = 0;
-            if (t.state == TransferTask::Done) pct = 1000;
-            else if (t.size > 0) pct = (int)qBound<qint64>(0, t.done * 1000 / t.size, 1000);
-            bar->setValue(pct);
+            int phasePermille = 0;
+            if (t.size > 0) phasePermille = (int)qBound<qint64>(0, t.done * 1000 / t.size, 1000);
+            int overallPermille = phasePermille;
+            if (t.kind == TransferTask::Upload && t.state != TransferTask::Done) {
+                const int kFirstPhaseWeight = 100; // 缓存/校验占前 10%，上传占后 90%
+                bool firstPhase = (t.md5.isEmpty() && t.sha1.isEmpty());
+                if (firstPhase) overallPermille = phasePermille * kFirstPhaseWeight / 1000;
+                else overallPermille = kFirstPhaseWeight + phasePermille * (1000 - kFirstPhaseWeight) / 1000;
+            }
+            if (t.state == TransferTask::Done) overallPermille = 1000;
+            bar->setValue(overallPermille);
+            if (bar->format() != "%p%") bar->setFormat("%p%");
         }
         if (speedLbl) {
             bool running = (t.state == TransferTask::Running);
             speedLbl->setText(running && spd > 0.5 ? humanSize((qint64)spd) + "/s" : "—");
         }
         if (statusLbl) {
-            QString st = (t.state == TransferTask::Failed) ? ("失败：" + t.error) : t.phase;
+            int phasePct = 0;
+            if (t.size > 0) phasePct = (int)qBound<qint64>(0, (t.done * 100 + t.size / 2) / t.size, 100);
+            QString st;
+            if (t.state == TransferTask::Failed) {
+                st = "失败：" + t.error;
+            } else if (t.state == TransferTask::Canceled) {
+                st = "已取消";
+            } else if (t.state == TransferTask::Done) {
+                st = t.phase;
+            } else if (t.state == TransferTask::Paused) {
+                if (t.kind == TransferTask::Upload) {
+                    bool first = (t.md5.isEmpty() && t.sha1.isEmpty());
+                    QString base = first ? (t.cachePath.isEmpty() ? "校验" : "缓存") : "上传";
+                    st = QString("已暂停(%1 %2%)").arg(base).arg(phasePct);
+                } else {
+                    st = QString("已暂停(下载 %1%)").arg(phasePct);
+                }
+            } else {
+                QString ph = t.phase;
+                if (ph.isEmpty() || ph == "等待中") {
+                    st = ph.isEmpty() ? "等待中" : ph;
+                } else {
+                    if (ph.startsWith("继续上传")) ph = "继续上传";
+                    else if (ph.startsWith("继续下载")) ph = "继续下载";
+                    if (ph == "获取下载链接") st = ph;
+                    else st = QString("%1(%2%)").arg(ph).arg(phasePct);
+                }
+            }
             statusLbl->setText(st);
             statusLbl->setToolTip(t.error);
             if (t.state == TransferTask::Failed) statusLbl->setStyleSheet("color:#d93025;");
