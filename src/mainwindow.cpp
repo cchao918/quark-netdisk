@@ -2096,9 +2096,6 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     if (!m_quitRequested && cfg.closeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
         hide();
-        if (m_tray) {
-            m_tray->showMessage("夸克网盘", "已最小化到系统托盘，传输与同步继续在后台运行", QSystemTrayIcon::Information, 3000);
-        }
         return;
     }
     pauseAllTasks();
