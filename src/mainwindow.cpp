@@ -2095,15 +2095,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
     TransferManager &mgr = TransferManager::instance();
     if (!m_quitRequested && cfg.closeToTray && m_tray && m_tray->isVisible()) {
         event->ignore();
-        bool hadActive = mgr.activeCount() > 0;
-        pauseAllTasks();
-        mgr.saveTasksState();
         hide();
-        if (hadActive && m_tray) {
-            m_tray->showMessage("夸克网盘", "已最小化到系统托盘并自动暂停传输任务；点击托盘图标可继续", QSystemTrayIcon::Information, 4000);
-        } else if (!m_trayHintShown && m_tray) {
-            m_trayHintShown = true;
-            m_tray->showMessage("夸克网盘", "已最小化到系统托盘，点击托盘图标可显示/隐藏窗口", QSystemTrayIcon::Information, 3000);
+        if (m_tray) {
+            m_tray->showMessage("夸克网盘", "已最小化到系统托盘，传输与同步继续在后台运行", QSystemTrayIcon::Information, 3000);
         }
         return;
     }

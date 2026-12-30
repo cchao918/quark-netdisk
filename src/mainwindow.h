@@ -186,7 +186,6 @@ private:
     QMenu *m_trayMenu = nullptr;
     QAction *m_trayToggleAction = nullptr;
     bool m_quitRequested = false;
-    bool m_trayHintShown = false;
 };
 
 
